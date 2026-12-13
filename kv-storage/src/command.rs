@@ -40,11 +40,11 @@ impl Command {
 
         match tag {
             1 => {
-                let key_size = (u32::from_le_bytes(payload[1..5].try_into().unwrap())) as usize;
                 if payload.len() < 5 {
                     return Err(Error::Corruption("payload len in < 5".to_string()));
                 }
 
+                let key_size = (u32::from_le_bytes(payload[1..5].try_into().unwrap())) as usize;
                 if key_size + 5 > payload.len() {
                     return Err(Error::Corruption(
                         "key size larger than the payload".to_string(),
@@ -60,11 +60,11 @@ impl Command {
                 })
             }
             2 => {
-                let key_size = (u32::from_le_bytes(payload[1..5].try_into().unwrap())) as usize;
                 if payload.len() < 5 {
                     return Err(Error::Corruption("payload len in < 5".to_string()));
                 }
 
+                let key_size = (u32::from_le_bytes(payload[1..5].try_into().unwrap())) as usize;
                 if key_size + 5 != payload.len() {
                     return Err(Error::Corruption("length mismatch".to_string()));
                 }

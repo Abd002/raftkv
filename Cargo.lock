@@ -57,6 +57,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kv-raft"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
 name = "kv-storage"
 version = "0.1.0"
 dependencies = [
