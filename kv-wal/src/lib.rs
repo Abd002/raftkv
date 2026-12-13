@@ -18,7 +18,7 @@ const MAX_RECORD_SIZE: u32 = 64 << 20;
 const HEADER_SIZE: u32 = 8;
 
 /// encode the payload to store it in the storage
-pub fn encode(payload: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
+fn encode(payload: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
     let len: u32 = payload.len() as u32;
 
     if len > MAX_RECORD_SIZE {
@@ -47,7 +47,7 @@ pub fn encode(payload: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
 }
 
 /// decode the payload from the storage
-pub fn decode(buffer: &[u8]) -> Result<Option<(&[u8], u32)>> {
+fn decode(buffer: &[u8]) -> Result<Option<(&[u8], u32)>> {
     if (buffer.len() as u32) < HEADER_SIZE {
         return Ok(None);
     }
