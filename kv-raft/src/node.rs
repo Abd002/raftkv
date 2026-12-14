@@ -1,8 +1,10 @@
 use std::{collections::BTreeSet, mem};
 
-use crate::{Envelope, Generator, Message, NodeId, RaftLog, Term};
+use crate::rng::Generator;
 
-#[derive(Debug, Clone, PartialEq)]
+use crate::{Envelope, Message, NodeId, RaftLog, Term};
+
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Role {
     Follower,
     Candidate,
@@ -11,11 +13,11 @@ pub enum Role {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    id: NodeId,
-    peers: Vec<NodeId>,
-    election_timeout_min: u64,
-    election_timeout_max: u64,
-    seed: u64,
+    pub id: NodeId,
+    pub peers: Vec<NodeId>,
+    pub election_timeout_min: u64,
+    pub election_timeout_max: u64,
+    pub seed: u64,
 }
 
 pub struct RaftNode {
@@ -140,7 +142,7 @@ impl RaftNode {
     }
 
     pub fn role(&self) -> Role {
-        self.role.clone()
+        self.role
     }
     pub fn term(&self) -> Term {
         self.term

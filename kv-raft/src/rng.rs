@@ -21,6 +21,6 @@ impl Generator {
     }
 
     pub fn range(&mut self, min: u64, max: u64) -> u64 {
-        min.wrapping_add(self.next_u64() % (max - min))
+        min.wrapping_add(self.next_u64() % (max + 1 - min))
     }
 }
