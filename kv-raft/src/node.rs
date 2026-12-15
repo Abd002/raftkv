@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, mem};
 
 use crate::rng::Generator;
 
-use crate::{Envelope, Message, NodeId, RaftLog, Term};
+use crate::{Envelope, Index, Message, NodeId, RaftLog, Term};
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Role {
@@ -18,6 +18,7 @@ pub struct Config {
     pub election_timeout_min: u64,
     pub election_timeout_max: u64,
     pub seed: u64,
+    pub heartbeat_interval: u64,
 }
 
 pub struct RaftNode {
@@ -31,6 +32,9 @@ pub struct RaftNode {
     votes: BTreeSet<NodeId>,
     rng: Generator,
     outbox: Vec<Envelope>,
+    heartbeat_elapsed: u64,
+    commit_index: Index,
+    leader: Option<NodeId>,
 }
 
 impl RaftNode {
@@ -48,6 +52,9 @@ impl RaftNode {
             votes: BTreeSet::new(),
             rng,
             outbox: Vec::new(),
+            heartbeat_elapsed: 0,
+            commit_index: Index(0),
+            leader: None,
         }
     }
 
@@ -57,6 +64,24 @@ impl RaftNode {
 
             if self.election_elapsed == self.election_timeout {
                 self.starting_an_election();
+            }
+        } else {
+            self.heartbeat_elapsed += 1;
+            if self.heartbeat_elapsed == self.config.heartbeat_interval {
+                for p in self.config.peers.iter() {
+                    self.outbox.push(Envelope {
+                        from: self.config.id,
+                        to: *p,
+                        message: Message::AppendEntries {
+                            term: self.term,
+                            leader: self.config.id,
+                            prev_log_index: self.log.last_index(),
+                            prev_log_term: self.log.last_term(),
+                            entries: vec![],
+                            leader_commit: self.commit_index,
+                        },
+                    });
+                }
             }
         }
     }
@@ -134,6 +159,60 @@ impl RaftNode {
                     }
                 }
             }
+            Message::AppendEntries {
+                term,
+                leader,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit,
+            } => {
+                if self.role == Role::Leader {
+                    return;
+                }
+
+                let success;
+                let mut match_index = Index(0);
+
+                if term < self.term {
+                    success = false;
+                } else {
+                    self.role = Role::Follower;
+                    self.leader = Some(leader);
+                    self.election_elapsed = 0;
+
+                    let entries_len = entries.len();
+
+                    success = self
+                        .log
+                        .append_entries(prev_log_index, prev_log_term, entries);
+
+                    match_index = Index(prev_log_index.0 + entries_len as u64);
+
+                    self.commit_index =
+                        std::cmp::max(self.commit_index, std::cmp::min(leader_commit, match_index));
+                }
+
+                if !success {
+                    match_index = Index(0);
+                }
+                let term = self.term;
+
+                self.outbox.push(Envelope {
+                    from: self.config.id,
+                    to: leader,
+                    message: Message::AppendEntriesResponse {
+                        term,
+                        success,
+                        match_index,
+                    },
+                });
+            }
+            Message::AppendEntriesResponse {
+                term: _term,
+                success: _success,
+                match_index: _match_index,
+            } => todo!(),
         }
     }
 
@@ -149,6 +228,9 @@ impl RaftNode {
     }
     pub fn voted_for(&self) -> Option<NodeId> {
         self.voted_for
+    }
+    pub fn commit_index(&self) -> Index {
+        self.commit_index
     }
 }
 
@@ -167,6 +249,7 @@ mod tests {
             election_timeout_min: 10,
             election_timeout_max: 20,
             seed: 7,
+            heartbeat_interval: 3,
         }
     }
 
@@ -192,6 +275,70 @@ mod tests {
             last_log_index: Index(last_log_index),
             last_log_term: Term(last_log_term),
         }
+    }
+
+    fn run_until_quiet(nodes: &mut [RaftNode]) {
+        loop {
+            let mut pending = Vec::new();
+
+            for node in nodes.iter_mut() {
+                pending.extend(node.take_messages());
+            }
+
+            if pending.is_empty() {
+                break;
+            }
+
+            for envelope in pending {
+                let index = (envelope.to.0 - 1) as usize;
+                nodes[index].step(envelope.from, envelope.message);
+            }
+        }
+    }
+
+    fn append_entries(
+        term: u64,
+        prev_log_index: u64,
+        prev_log_term: u64,
+        entries: Vec<Entry>,
+        commit: u64,
+    ) -> Message {
+        Message::AppendEntries {
+            term: Term(term),
+            leader: NodeId(2),
+            prev_log_index: Index(prev_log_index),
+            prev_log_term: Term(prev_log_term),
+            entries,
+            leader_commit: Index(commit),
+        }
+    }
+
+    fn test_entry(index: u64, term: u64) -> Entry {
+        Entry {
+            index: Index(index),
+            term: Term(term),
+            data: Bytes::new(),
+        }
+    }
+
+    fn three_nodes() -> Vec<RaftNode> {
+        vec![
+            RaftNode::new(Config {
+                id: NodeId(1),
+                peers: vec![NodeId(2), NodeId(3)],
+                ..default_config()
+            }),
+            RaftNode::new(Config {
+                id: NodeId(2),
+                peers: vec![NodeId(1), NodeId(3)],
+                ..default_config()
+            }),
+            RaftNode::new(Config {
+                id: NodeId(3),
+                peers: vec![NodeId(1), NodeId(2)],
+                ..default_config()
+            }),
+        ]
     }
 
     #[test]
@@ -443,5 +590,167 @@ mod tests {
         assert_eq!(node.role(), Role::Leader);
         assert_eq!(node.term(), Term(1));
         assert!(node.take_messages().is_empty());
+    }
+
+    #[test]
+    fn leader_sends_heartbeats() {
+        let mut nodes = three_nodes();
+
+        while nodes[0].role() != Role::Candidate {
+            nodes[0].tick();
+        }
+
+        run_until_quiet(&mut nodes);
+
+        assert_eq!(nodes[0].role(), Role::Leader);
+
+        for _ in 0..3 {
+            nodes[0].tick();
+        }
+
+        let messages = nodes[0].take_messages();
+
+        assert_eq!(messages.len(), 2);
+
+        for envelope in &messages {
+            assert!(matches!(
+                &envelope.message,
+                Message::AppendEntries {
+                    term: Term(1),
+                    leader: NodeId(1),
+                    prev_log_index,
+                    entries,
+                    ..
+                } if *prev_log_index == nodes[0].log.last_index()
+                    && entries.is_empty()
+            ));
+        }
+
+        assert!(messages.iter().any(|m| m.to == NodeId(2)));
+        assert!(messages.iter().any(|m| m.to == NodeId(3)));
+    }
+
+    #[test]
+    fn heartbeats_prevent_election() {
+        let mut config = default_config();
+        config.peers.clear();
+
+        let mut node = RaftNode::new(config);
+
+        for i in 0..100 {
+            node.tick();
+
+            if (i + 1) % 5 == 0 {
+                node.step(NodeId(2), append_entries(1, 0, 0, vec![], 0));
+            }
+        }
+
+        assert_ne!(node.role(), Role::Candidate);
+        assert_eq!(node.term(), Term(1));
+    }
+
+    #[test]
+    fn candidate_steps_down_same_term() {
+        let mut node = RaftNode::new(default_config());
+
+        make_candidate(&mut node);
+
+        assert_eq!(node.role(), Role::Candidate);
+
+        node.step(NodeId(2), append_entries(1, 0, 0, vec![], 0));
+
+        assert_eq!(node.role(), Role::Follower);
+        assert_eq!(node.term(), Term(1));
+        assert_eq!(node.voted_for(), Some(NodeId(1)));
+    }
+
+    #[test]
+    fn rejects_stale_leader() {
+        let mut node = RaftNode::new(default_config());
+
+        node.step(NodeId(3), request_vote(2, 3, 0, 0));
+
+        assert_eq!(node.term(), Term(2));
+
+        node.take_messages();
+
+        node.step(NodeId(2), append_entries(1, 0, 0, vec![], 0));
+
+        let messages = node.take_messages();
+
+        assert_eq!(messages.len(), 1);
+
+        assert_eq!(
+            messages[0].message,
+            Message::AppendEntriesResponse {
+                term: Term(2),
+                success: false,
+                match_index: Index(0),
+            }
+        );
+
+        assert_eq!(node.term(), Term(2));
+    }
+
+    #[test]
+    fn rejects_gap() {
+        let mut node = RaftNode::new(default_config());
+
+        node.step(NodeId(2), append_entries(1, 3, 1, vec![], 0));
+
+        let messages = node.take_messages();
+
+        assert_eq!(messages.len(), 1);
+
+        assert_eq!(
+            messages[0].message,
+            Message::AppendEntriesResponse {
+                term: Term(1),
+                success: false,
+                match_index: Index(0),
+            }
+        );
+    }
+
+    #[test]
+    fn appends_and_reports_match() {
+        let mut node = RaftNode::new(default_config());
+
+        let entries = vec![test_entry(1, 1), test_entry(2, 1)];
+
+        node.step(NodeId(2), append_entries(1, 0, 0, entries, 0));
+
+        let messages = node.take_messages();
+
+        assert_eq!(messages.len(), 1);
+
+        assert_eq!(
+            messages[0].message,
+            Message::AppendEntriesResponse {
+                term: Term(1),
+                success: true,
+                match_index: Index(2),
+            }
+        );
+
+        assert_eq!(node.log.last_index(), Index(2));
+    }
+
+    #[test]
+    fn commit_capped_by_message() {
+        let mut node = RaftNode::new(default_config());
+
+        node.log.append_entries(
+            Index(0),
+            Term(0),
+            vec![test_entry(1, 1), test_entry(2, 1), test_entry(3, 1)],
+        );
+
+        node.step(
+            NodeId(2),
+            append_entries(1, 0, 0, vec![test_entry(1, 1)], 3),
+        );
+
+        assert_eq!(node.commit_index, Index(1));
     }
 }
